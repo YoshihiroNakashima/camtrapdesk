@@ -129,7 +129,9 @@ def main() -> None:
             if run([PY, "-m", "pip", "install", "-r", os.path.join(ROOT, "requirements.txt")], logf) != 0:
                 fail("ライブラリの取得に失敗しました。ネットワーク接続を確認して、もう一度実行してください。")
             if run(check, logf) != 0:
-                fail("ライブラリの読み込みに失敗しました。.venv フォルダを削除してから、もう一度実行してください。")
+                fail("ライブラリの読み込みに失敗しました。.venv フォルダを削除してから、もう一度実行してください。\n"
+                     "   「DLL load failed」のときは、Python が Anaconda のものだと起こることがあります。python.org の Python を入れるか、\n"
+                     "   Microsoft の「Visual C++ 再頒布可能パッケージ（x64）」を入れてから、もう一度実行してください。")
             say("セットアップが終わりました。")
     say("camtrapdesk を起動します。")
     kwargs = {}
