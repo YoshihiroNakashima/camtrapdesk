@@ -15,6 +15,7 @@ import csv
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -170,7 +171,8 @@ class Locator:
     def __init__(self, roots: list[str]):
         self.roots = [r for r in roots if r]
         self._seasons: dict[str, dict[str, list[str]]] = {}     # root → season_key → [Season フォルダのパス]
-        self._files: dict[str, dict[str, str]] = {}             # Station フォルダのパス → stem_key → 実際のファイル名
+        self._stations: dict[str, dict[str, str]] = {}          # Season フォルダのパス → 小文字の名前 → 実際の Station フォルダ名
+        self._files: dict[str, dict[str, tuple[str, int]]] = {} # Station フォルダのパス → stem_key → (実際のファイル名, サイズ)
         self.errors: list[str] = []
 
     def season_dirs(self, root: str) -> dict[str, list[str]]:
@@ -188,42 +190,84 @@ class Locator:
             self._seasons[root] = d
         return self._seasons[root]
 
-    def files_in(self, station_dir: str) -> dict[str, str]:
-        if station_dir not in self._files:
+    def stations_in(self, season_dir: str) -> dict[str, str]:
+        """Season フォルダの中のフォルダ（小文字の名前 → 実際の名前）。一度読んだら覚える（NAS では一覧が遅いため）。"""
+        if season_dir not in self._stations:
             d: dict[str, str] = {}
+            try:
+                with os.scandir(season_dir) as it:
+                    for e in it:
+                        if e.is_dir(follow_symlinks=False):
+                            d.setdefault(e.name.lower(), e.name)
+            except OSError:
+                pass
+            self._stations[season_dir] = d
+        return self._stations[season_dir]
+
+    def files_in(self, station_dir: str) -> dict[str, tuple[str, int]]:
+        """Station フォルダの中のファイル（stem_key → (実際の名前, サイズ)）。一度読んだら覚える。"""
+        if station_dir not in self._files:
+            d: dict[str, tuple[str, int]] = {}
             try:
                 with os.scandir(station_dir) as it:
                     for e in it:
                         if e.is_file(follow_symlinks=False) and not e.name.endswith(".part"):
-                            d.setdefault(stem_key(e.name), e.name)
+                            try:
+                                size = e.stat(follow_symlinks=False).st_size   # Windows では一覧に含まれていて追加の問い合わせは無い
+                            except OSError:
+                                size = 0
+                            d.setdefault(stem_key(e.name), (e.name, size))
             except OSError:
                 pass
             self._files[station_dir] = d
         return self._files[station_dir]
 
-    def find(self, season: str, station: str, file: str) -> tuple[str, str, str] | None:
-        """(保存場所の root, root からの相対パス, フルパス) を返す。無ければ None。root の順に探し、最初に見つかったもの。"""
+    def find(self, season: str, station: str, file: str) -> tuple[str, str, str, int] | None:
+        """(保存場所の root, root からの相対パス, フルパス, サイズ) を返す。無ければ None。root の順に探し、最初に見つかったもの。"""
         skey, fkey = season_key(season), stem_key(file)
         st = (station or "").strip()
         if not st or not fkey:
             return None
         for root in self.roots:
             for sdir in self.season_dirs(root).get(skey, []):
-                cand = os.path.join(sdir, st)
-                if not os.path.isdir(cand):
-                    # Station フォルダ名の大文字小文字の違いを許す
-                    try:
-                        names = {n.lower(): n for n in os.listdir(sdir)}
-                    except OSError:
-                        continue
-                    if st.lower() not in names:
-                        continue
-                    cand = os.path.join(sdir, names[st.lower()])
-                name = self.files_in(cand).get(fkey)
-                if name:
-                    full = os.path.join(cand, name)
-                    return root, os.path.relpath(full, root), full
+                actual = self.stations_in(sdir).get(st.lower())   # Station フォルダ名の大文字小文字の違いを許す
+                if not actual:
+                    continue
+                cand = os.path.join(sdir, actual)
+                hit = self.files_in(cand).get(fkey)
+                if hit:
+                    full = os.path.join(cand, hit[0])
+                    return root, os.path.relpath(full, root), full, hit[1]
         return None
+
+
+class DestIndex:
+    """コピー先のフォルダごとに、ある名前（拡張子を除く）の集合を覚える。フォルダの一覧を毎回取り直さないため。"""
+
+    def __init__(self) -> None:
+        self._dirs: dict[str, set[str]] = {}
+        self._lock = threading.Lock()
+
+    def has(self, dst: str) -> bool:
+        d = os.path.dirname(dst)
+        key = stem_key(os.path.basename(dst))
+        with self._lock:
+            s = self._dirs.get(d)
+            if s is None:
+                s = set()
+                try:
+                    with os.scandir(d) as it:
+                        for e in it:
+                            if e.is_file() and not e.name.endswith(".part"):
+                                s.add(stem_key(e.name))
+                except OSError:
+                    pass
+                self._dirs[d] = s
+            return key in s
+
+    def add(self, dst: str) -> None:
+        with self._lock:
+            self._dirs.setdefault(os.path.dirname(dst), set()).add(stem_key(os.path.basename(dst)))
 
 
 # ----------------------------------------------------------------------------
@@ -243,6 +287,7 @@ class CopyItem:
     size: int = 0
     status: str = "pending"       # pending / exists / missing / done / failed / skipped
     note: str = ""
+    seconds: float = 0.0          # コピーにかかった時間
 
     @property
     def label(self) -> str:
@@ -256,6 +301,7 @@ class CopyPlan:
     selected_rows: list[int]
     items: list[CopyItem]
     issues: list[str] = field(default_factory=list)
+    dest_index: DestIndex = field(default_factory=DestIndex, repr=False)
 
     @property
     def to_copy(self) -> list[CopyItem]:
@@ -307,27 +353,11 @@ def build_plan(table: Table, selected: list[int], roots: list[str], dest: str,
         if found is None:
             it.status, it.note = "missing", "保存場所に見つかりません"
             continue
-        it.root, it.rel, it.src = found
-        try:
-            it.size = os.path.getsize(it.src)
-        except OSError as e:
-            it.status, it.note = "missing", f"読めません: {e}"
-            continue
-        if _exists_by_name(os.path.join(dest, it.rel)):
+        it.root, it.rel, it.src, it.size = found
+        if plan.dest_index.has(os.path.join(dest, it.rel)):
             it.status, it.note = "exists", "コピー先に同じ名前のファイルがあります"
     plan.issues.extend(loc.errors)
     return plan
-
-
-def _exists_by_name(dst: str) -> bool:
-    """コピー先に同じ名前（拡張子・大文字小文字は無視）のファイルがあるか。"""
-    d = os.path.dirname(dst)
-    key = stem_key(os.path.basename(dst))
-    try:
-        with os.scandir(d) as it:
-            return any(e.is_file() and not e.name.endswith(".part") and stem_key(e.name) == key for e in it)
-    except OSError:
-        return False
 
 
 # ----------------------------------------------------------------------------
@@ -347,7 +377,8 @@ class CopyStats:
     @property
     def message(self) -> str:
         head = "中止" if self.stopped else "完了"
-        m = f"{head}: {self.n_done} 本コピー（{self.bytes_done / 1e9:.2f} GB、{self.seconds:.0f} 秒）"
+        rate = self.bytes_done / 1e6 / self.seconds if self.seconds > 0 else 0.0
+        m = f"{head}: {self.n_done} 本コピー（{self.bytes_done / 1e9:.2f} GB、{self.seconds:.0f} 秒、{rate:.0f} MB/s）"
         if self.n_failed:
             m += f"、失敗 {self.n_failed}"
         if self.n_skipped:
@@ -355,35 +386,112 @@ class CopyStats:
         return m
 
 
-def _copy_one(it: CopyItem, dest: str, verify_hash: bool, stop: threading.Event) -> None:
+def _winpath(p: str) -> str:
+    """長いパスも通るように \\\\?\\ を付ける（UNC は \\\\?\\UNC\\）。"""
+    a = os.path.abspath(p)
+    if a.startswith("\\\\?\\"):
+        return a
+    if a.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + a[2:]
+    return "\\\\?\\" + a
+
+
+_fast_copy_ok = True   # Windows の CopyFileExW が（ctypes の問題などで）使えなかったら、以後は Python のコピーにする
+
+
+def copy_file_fast(src: str, dst: str, stop: threading.Event | None = None,
+                   progress: Callable[[int], None] | None = None) -> None:
+    """src を dst にコピーする。Windows では CopyFileExW（Explorer と同じ経路。大きなファイル向けの読み書きで、
+    NAS の中同士なら NAS が直接コピーする）。進み具合を progress(転送済みバイト) に伝え、stop が立てば途中でやめて
+    書きかけを消し CopyCancelled を投げる。他の OS は shutil.copyfile。"""
+    global _fast_copy_ok
+    if sys.platform == "win32" and _fast_copy_ok:
+        try:
+            _copy_file_winapi(src, dst, stop, progress)
+            return
+        except (CopyCancelled, OSError):
+            raise
+        except Exception:
+            _fast_copy_ok = False
+    shutil.copyfile(src, dst)
+    if stop is not None and stop.is_set():
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        raise CopyCancelled("停止されました")
+    if progress:
+        try:
+            progress(os.path.getsize(dst))
+        except OSError:
+            pass
+
+
+def _copy_file_winapi(src: str, dst: str, stop: threading.Event | None, progress: Callable[[int], None] | None) -> None:
+    import ctypes
+    from ctypes import wintypes as wt
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    PROGRESS_CONTINUE, PROGRESS_CANCEL = 0, 1
+    ERROR_REQUEST_ABORTED = 1235
+    CB = ctypes.WINFUNCTYPE(wt.DWORD, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
+                            wt.DWORD, wt.DWORD, wt.HANDLE, wt.HANDLE, ctypes.c_void_p)
+
+    def on_progress(total, transferred, *_args):
+        if stop is not None and stop.is_set():
+            return PROGRESS_CANCEL
+        if progress:
+            try:
+                progress(int(transferred))
+            except Exception:
+                pass
+        return PROGRESS_CONTINUE
+
+    cb = CB(on_progress)
+    cancel = wt.BOOL(False)
+    k32.CopyFileExW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, CB, ctypes.c_void_p, ctypes.POINTER(wt.BOOL), wt.DWORD]
+    k32.CopyFileExW.restype = wt.BOOL
+    ok = k32.CopyFileExW(_winpath(src), _winpath(dst), cb, None, ctypes.byref(cancel), 0)
+    if not ok:
+        err = ctypes.get_last_error()
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        if err == ERROR_REQUEST_ABORTED:
+            raise CopyCancelled("停止されました")
+        raise ctypes.WinError(err)
+
+
+def _copy_one(it: CopyItem, dest: str, verify_hash: bool, stop: threading.Event, index: DestIndex,
+              progress: Callable[[int], None] | None = None) -> None:
     dst = os.path.join(dest, it.rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    if _exists_by_name(dst):
+    if index.has(dst):
         it.status, it.note = "exists", "コピー先に同じ名前のファイルがあります"
         return
     tmp = dst + ".part"
+    t0 = time.time()
     try:
         if verify_hash:
-            _n, h_src = copy_with_hash(it.src, dst, should_stop=stop.is_set)
+            _n, h_src = copy_with_hash(it.src, dst, progress=progress, should_stop=stop.is_set)
             h_dst = hash_file(dst)
             if h_src != h_dst:
                 os.remove(dst)
                 raise OSError("ハッシュが一致しません（コピー先を消しました）")
         else:
-            shutil.copyfile(it.src, tmp)
-            if stop.is_set():
-                os.remove(tmp)
-                raise CopyCancelled("停止されました")
+            copy_file_fast(it.src, tmp, stop=stop, progress=progress)
             st = os.stat(it.src)
-            if os.path.getsize(tmp) != st.st_size:
+            got = os.path.getsize(tmp)
+            if got != st.st_size:
                 os.remove(tmp)
-                raise OSError(f"サイズが合いません（元 {st.st_size} / コピー {os.path.getsize(tmp)}）")
+                raise OSError(f"サイズが合いません（元 {st.st_size} / コピー {got}）")
             os.replace(tmp, dst)
             try:
                 os.utime(dst, (st.st_atime, st.st_mtime))
             except OSError:
                 pass
         it.status = "done"
+        index.add(dst)
     except CopyCancelled:
         it.status, it.note = "skipped", "中止"
         raise
@@ -394,6 +502,8 @@ def _copy_one(it: CopyItem, dest: str, verify_hash: bool, stop: threading.Event)
         except OSError:
             pass
         it.status, it.note = "failed", str(e)
+    finally:
+        it.seconds = time.time() - t0
 
 
 def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
@@ -401,23 +511,40 @@ def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
              on_progress: Callable[[int, int, int], None] | None = None,
              on_log: Callable[[str], None] | None = None,
              write_reports: bool = True) -> CopyStats:
-    """計画のうち pending のものをコピーする。on_progress(終わった本数, 全体の本数, 終わったバイト数)。"""
+    """計画のうち pending のものをコピーする。on_progress(終わった本数, 全体の本数, 転送済みバイト数（途中の分も含む）)。"""
     stop = stop or threading.Event()
     items = plan.to_copy
     stats = CopyStats()
     t0 = time.time()
     total = len(items)
     done_n = 0
+    inflight: dict[int, int] = {}
     lock = threading.Lock()
+    last_emit = [0.0]
+
+    def emit(force: bool = False) -> None:
+        if on_progress and (force or time.time() - last_emit[0] > 0.5):
+            last_emit[0] = time.time()
+            on_progress(done_n, total, stats.bytes_done + sum(inflight.values()))
 
     def work(it: CopyItem) -> CopyItem:
         if stop.is_set():
             it.status, it.note = "skipped", "中止"
             return it
+        key = id(it)
+
+        def prog(n: int) -> None:
+            with lock:
+                inflight[key] = n
+                emit()
+
         try:
-            _copy_one(it, plan.dest, verify_hash, stop)
+            _copy_one(it, plan.dest, verify_hash, stop, plan.dest_index, progress=prog)
         except CopyCancelled:
             pass
+        finally:
+            with lock:
+                inflight.pop(key, None)
         return it
 
     with ThreadPoolExecutor(max_workers=max(1, int(parallel)), thread_name_prefix="select-copy") as ex:
@@ -429,7 +556,8 @@ def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
                     stats.n_done += 1
                     stats.bytes_done += it.size
                     if on_log:
-                        on_log(f"{it.rel}（{it.size / 1e6:.0f} MB）")
+                        rate = it.size / 1e6 / it.seconds if it.seconds > 0 else 0.0
+                        on_log(f"{it.rel}（{it.size / 1e6:.0f} MB、{it.seconds:.1f} 秒、{rate:.0f} MB/s）")
                 elif it.status == "failed":
                     stats.n_failed += 1
                     if on_log:
@@ -441,8 +569,7 @@ def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
                 else:
                     stats.n_skipped += 1
                 done_n += 1
-                if on_progress:
-                    on_progress(done_n, total, stats.bytes_done)
+                emit(force=True)
     stats.stopped = stop.is_set()
     stats.seconds = time.time() - t0
     if write_reports:

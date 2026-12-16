@@ -542,6 +542,7 @@ class SelectCopyPage(QWidget):
         if QMessageBox.question(self, "コピーの実行", "\n".join(lines)) != QMessageBox.StandardButton.Yes:
             return
         self._copying = True
+        self._copy_t0 = time.time()
         self._stop.clear()
         self.start_btn.setEnabled(False)
         self.scan_btn.setEnabled(False)
@@ -571,9 +572,12 @@ class SelectCopyPage(QWidget):
     def _on_copy_progress(self, done: int, total: int, nbytes: int) -> None:
         plan = self.plan
         total_bytes = plan.n_bytes if plan else 0
-        self.bar.setValue(int(1000 * nbytes / total_bytes) if total_bytes else (int(1000 * done / total) if total else 0))
-        self.bar.setFormat(f"{done}/{total} 本（{human_size(nbytes)}）")
-        self.status_label.setText(f"コピー中… {done}/{total} 本")
+        self.bar.setValue(min(1000, int(1000 * nbytes / total_bytes)) if total_bytes else (int(1000 * done / total) if total else 0))
+        self.bar.setFormat(f"{done}/{total} 本（{human_size(nbytes)} / {human_size(total_bytes)}）")
+        dt = time.time() - getattr(self, "_copy_t0", time.time())
+        rate = nbytes / 1e6 / dt if dt > 0.5 else 0.0
+        left = (total_bytes - nbytes) / (rate * 1e6) if rate > 0 else 0.0
+        self.status_label.setText(f"コピー中… {done}/{total} 本、{rate:.0f} MB/s" + (f"、残り約 {left / 60:.0f} 分" if rate > 0 and left > 90 else ""))
 
     def _on_copy_done(self, st: S.CopyStats) -> None:
         self._copying = False
