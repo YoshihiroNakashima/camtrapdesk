@@ -104,6 +104,16 @@ class Settings:
     auto_dismiss_scan_dialog: bool = True   # Windows の「スキャンして修復しますか」を自動で「スキャンせずに続行」にする
     repair_after_ingest: bool = True        # 取り込みの一括が終わったとき、読めないファイルのあったカードの修復（chkdsk）を提案する
     suppress_toasts_while_ingesting: bool = True   # 「取り込みを開始」から止めるまで、Windows の通知ポップアップ（右下）を止める
+    # --- 動画を選んでコピー（表の条件に合う動画を、階層を保って別の場所へコピー） ---
+    select_copy_table: str = ""                   # 1 行 1 動画の表（csv / Excel）
+    select_copy_roots: list[str] = field(default_factory=list)   # 動画の場所（この順に探す）
+    select_copy_dest: str = ""                    # コピー先
+    select_copy_parallel: int = 2                 # 同時にコピーする本数
+    select_copy_verify: bool = False              # ハッシュで照合する（既定はサイズ照合）
+    select_copy_col_season: str = "Season"
+    select_copy_col_station: str = "Station"
+    select_copy_col_file: str = "File"
+    select_copy_filters: list[list[str]] = field(default_factory=list)   # [[列, 条件の種類, 値], ...]
     # --- カードを消す ---
     clear_mode: str = "ledger"           # ledger: 台帳と照合 / folder: 指定したフォルダの中身と照合（過去のカードなど）
     clear_folder: str = ""               # folder のときの動画の場所

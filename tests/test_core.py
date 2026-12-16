@@ -1673,3 +1673,134 @@ def test_portable_data_dir_and_ledger_backup(tmp_path, monkeypatch):
     ledger.backup_to(str(tmp_path / "b.sqlite"))
     copy = L.Ledger(str(tmp_path / "b.sqlite"))
     assert any(e["message"] == "hello" for e in copy.recent_events(limit=10))
+
+
+# ----------------------------------------------------------------------------
+# 動画を選んでコピー: 表の条件で選び、保存場所から探して、階層を保ってコピー
+# ----------------------------------------------------------------------------
+
+def _make_video_tree(root, spec):
+    """spec: {"N250102/BSN0482": ["IMG_0001.AVI", ...], ...} のとおりにファイルを作る（中身は名前、更新日時は固定）。"""
+    for rel, names in spec.items():
+        d = root / rel
+        d.mkdir(parents=True, exist_ok=True)
+        for n in names:
+            p = d / n
+            p.write_bytes(("video:" + rel + "/" + n).encode() * 100)
+            os.utime(p, (1_700_000_000, 1_700_000_000))
+
+
+def _write_csv(path, header, rows, encoding="utf-8"):
+    import csv
+    with open(path, "w", encoding=encoding, newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def test_select_copy_conditions_and_table():
+    """条件: いずれかに等しい（コンマ区切り）、含む、空欄。列名は大文字小文字と空白の違いを無視。無い列は注意にして無視。"""
+    from camtrapdesk.core import select_copy as S
+    t = S.Table(path="x.csv", header=["Season", "Station", "File", "Species", "DeleteFlag"],
+                rows=[["N250102", "BSN0482", "IMG_0001.AVI", "Others", "FALSE"],
+                      ["N250102", "BSN0482", "IMG_0001.AVI", "Deer", "FALSE"],
+                      ["N250102", "BSN0482", "IMG_0002.AVI", "", "TRUE"],
+                      ["N250102", "BSN0483", "IMG_0003.AVI", "others", "FALSE"],
+                      ["N250102", "BSN0483", "IMG_0004.AVI", "NA", "FALSE"]])
+    rows, issues = S.select_rows(t, [S.Condition("species", "eq", "Others")])
+    assert rows == [0, 3] and not issues                       # 大文字小文字は無視
+    rows, _ = S.select_rows(t, [S.Condition("Species", "eq", "Others, Deer"), S.Condition("DeleteFlag", "eq", "FALSE")])
+    assert rows == [0, 1, 3]
+    rows, _ = S.select_rows(t, [S.Condition("Species", "empty")])
+    assert rows == [2, 4]                                      # 空欄と NA
+    rows, _ = S.select_rows(t, [S.Condition("Species", "contains", "ther")])
+    assert rows == [0, 3]
+    rows, _ = S.select_rows(t, [S.Condition("Species", "ne", "Others")])
+    assert rows == [1, 2, 4]
+    rows, issues = S.select_rows(t, [S.Condition("Nope", "eq", "x"), S.Condition("Species", "eq", "")])
+    assert rows == [0, 1, 2, 3, 4] and len(issues) == 2        # 両方とも無視され、全行
+
+
+def test_select_copy_plan_and_copy(tmp_path):
+    """枝付きの Season フォルダ、拡張子の違い、複数行の動画、2 つ目の保存場所、見つからない行、コピー先にある名前。
+    コピーは階層を保ち、更新日時を引き継ぎ、報告 CSV をコピー先に書く。"""
+    from camtrapdesk.core import select_copy as S
+    y, z, dest = tmp_path / "Y" / "PRM_N", tmp_path / "Z" / "BOSO" / "MOVIE" / "PRM_N", tmp_path / "out"
+    _make_video_tree(y, {"N250102_P01/BSN0482": ["IMG_0001.mp4", "IMG_0005.AVI"],
+                         "N250102_P02/BSN0483": ["IMG_0003.AVI"]})
+    _make_video_tree(z, {"N250102/BSN0484": ["IMG_0004.AVI"], "N261016/BSN0001": ["IMG_0009.MP4"]})
+    csvp = tmp_path / "videos.csv"
+    header = ["Season", "Station", "File", "Species", "DeleteFlag"]
+    _write_csv(csvp, header, [
+        ["N250102", "BSN0482", "IMG_0001.AVI", "Others", "FALSE"],   # 実物は mp4、枝付き _P01
+        ["N250102", "BSN0482", "IMG_0001.AVI", "Deer", "FALSE"],     # 同じ動画の 2 行目（条件に合わない）
+        ["N250102", "BSN0483", "IMG_0003.AVI", "Others", "FALSE"],   # 枝付き _P02
+        ["N250102", "BSN0484", "IMG_0004.AVI", "Others", "FALSE"],   # Z: の方
+        ["N250102", "BSN0484", "IMG_0007.AVI", "Others", "FALSE"],   # どこにもない
+        ["N250102", "BSN0482", "IMG_0005.AVI", "Others", "FALSE"],   # コピー先に既にある（拡張子違い）
+        ["N261016", "BSN0001", "IMG_0009.MP4", "Deer", "FALSE"],     # 条件に合わない
+    ])
+    (dest / "N250102_P01" / "BSN0482").mkdir(parents=True)
+    (dest / "N250102_P01" / "BSN0482" / "IMG_0005.mp4").write_bytes(b"already")
+    t = S.read_table(str(csvp))
+    assert t.header == header and len(t.rows) == 7
+    assert S.guess_column(t, ("Season",)) == "Season"
+    rows, _ = S.select_rows(t, [S.Condition("Species", "eq", "Others")])
+    assert rows == [0, 2, 3, 4, 5]
+    plan = S.build_plan(t, rows, [str(y), str(z)], str(dest), "Season", "Station", "File")
+    assert not plan.issues
+    by = {it.file: it for it in plan.items}
+    assert len(plan.items) == 5 and by["IMG_0001.AVI"].rows == [0]
+    assert by["IMG_0001.AVI"].status == "pending" and by["IMG_0001.AVI"].rel == os.path.join("N250102_P01", "BSN0482", "IMG_0001.mp4")
+    assert by["IMG_0003.AVI"].rel == os.path.join("N250102_P02", "BSN0483", "IMG_0003.AVI")
+    assert by["IMG_0004.AVI"].root == str(z) and by["IMG_0004.AVI"].status == "pending"
+    assert by["IMG_0007.AVI"].status == "missing"
+    assert by["IMG_0005.AVI"].status == "exists"
+    assert [it.file for it in plan.to_copy] == ["IMG_0001.AVI", "IMG_0003.AVI", "IMG_0004.AVI"]
+    logs = []
+    st = S.run_copy(plan, parallel=2, verify_hash=False, on_log=logs.append)
+    assert st.n_done == 3 and st.n_failed == 0 and not st.stopped, logs
+    out = dest / "N250102_P01" / "BSN0482" / "IMG_0001.mp4"
+    assert out.read_bytes() == (y / "N250102_P01" / "BSN0482" / "IMG_0001.mp4").read_bytes()
+    assert int(out.stat().st_mtime) == 1_700_000_000                      # 更新日時を引き継ぐ
+    assert (dest / "N250102" / "BSN0484" / "IMG_0004.AVI").is_file()
+    assert (y / "N250102_P01" / "BSN0482" / "IMG_0001.mp4").is_file()    # 元は残る（切り取りではない）
+    assert not list(dest.rglob("*.part"))
+    names = sorted(os.path.basename(p) for p in st.reports)
+    assert len(names) == 3 and names[0].endswith("_log.csv") and names[1].endswith("_not_found.csv") and names[2].endswith("_selected.csv")
+    sel = (dest / names[2]).read_text(encoding="utf-8").splitlines()
+    assert len(sel) == 6 and sel[0] == ",".join(header)                   # 選んだ 5 行＋見出し
+    nf = (dest / names[1]).read_text(encoding="utf-8").splitlines()
+    assert len(nf) == 2 and "IMG_0007.AVI" in nf[1] and nf[0].endswith(",Reason")
+    # もう一度計画を作ると、コピー済みは「コピー先にあり」で飛ばされる（続きから）
+    plan2 = S.build_plan(t, rows, [str(y), str(z)], str(dest), "Season", "Station", "File")
+    assert plan2.count("exists") == 4 and plan2.count("missing") == 1 and not plan2.to_copy
+
+
+def test_select_copy_verify_hash_and_stop(tmp_path):
+    """ハッシュ照合でもコピーでき、停止すると残りは飛ばして中止になる。Shift_JIS の CSV も読める。"""
+    import threading
+    from camtrapdesk.core import select_copy as S
+    y, dest = tmp_path / "Y", tmp_path / "out"
+    _make_video_tree(y, {"N250102/BSN0482": [f"IMG_{i:04d}.AVI" for i in range(1, 7)]})
+    csvp = tmp_path / "v.csv"
+    _write_csv(csvp, ["Season", "Station", "File", "種"], [["250102", "BSN0482", f"IMG_{i:04d}.AVI", "その他"] for i in range(1, 7)],
+               encoding="cp932")
+    t = S.read_table(str(csvp))
+    assert t.header[3] == "種" and t.rows[0][3] == "その他"
+    rows, _ = S.select_rows(t, [S.Condition("種", "eq", "その他")])
+    plan = S.build_plan(t, rows, [str(y)], str(dest), "Season", "Station", "File")
+    assert len(plan.to_copy) == 6
+    st = S.run_copy(plan, parallel=1, verify_hash=True, write_reports=False)
+    assert st.n_done == 6 and not st.reports
+    # 停止: 最初の 1 本が終わったところで止める
+    dest2 = tmp_path / "out2"
+    plan = S.build_plan(t, rows, [str(y)], str(dest2), "Season", "Station", "File")
+    stop = threading.Event()
+
+    def on_progress(done, total, nbytes):
+        stop.set()
+
+    st = S.run_copy(plan, parallel=1, stop=stop, on_progress=on_progress, write_reports=False)
+    assert st.stopped and st.n_done >= 1 and st.n_skipped >= 1 and st.n_done + st.n_skipped == 6
+    assert not list(dest2.rglob("*.part"))

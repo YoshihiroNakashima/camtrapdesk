@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QListWidgetItem
 from .. import __version__
 from .context import AppContext
 from .pages.batch_convert_page import BatchConvertPage
+from .pages.select_copy_page import SelectCopyPage
 from .pages.clear_page import ClearPage
 from .pages.id_page import IdPage
 from .pages.ingest_page import IngestPage
@@ -61,6 +62,7 @@ class MainWindow(QMainWindow):
         self._add_page("3. カードを消す", ClearPage(ctx), "保存先（NAS）と照合できたカードの動画だけを削除し、消し忘れたカードが無いか確かめます")
         self._add_header("保存済みのデータ（任意）")
         self._add_page("動画を mp4 に変換", BatchConvertPage(ctx), "NAS や中継にすでにあるフォルダの AVI を後から mp4 に変換して容量を減らします")
+        self._add_page("動画を選んでコピー", SelectCopyPage(ctx), "1 行 1 動画の表の条件（例: Species が Others）に合う動画を、保存場所から探して階層を保ったまま別の場所へコピーします")
         self._add_header("記録・設定")
         self._add_page("台帳", LedgerPage(ctx), "取り込みの記録")
         self._add_page("設定", SettingsPage(ctx))

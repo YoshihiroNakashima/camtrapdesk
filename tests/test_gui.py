@@ -203,3 +203,73 @@ def test_gui_batch_convert_page(tmp_path, monkeypatch):
     win.grab().save(str(tmp_path / "batch_done.png"))
     win.close()
     _pump(app, 0.2)
+
+
+def test_gui_select_copy_page(tmp_path, monkeypatch):
+    """「動画を選んでコピー」画面: 表を読み、条件を付け、動画の場所とコピー先を指定して調べ、Yes でコピーする。設定は自動保存。"""
+    from test_core import _make_video_tree, _write_csv
+    monkeypatch.setenv("CAMTRAPDESK_HOME", str(tmp_path / "home"))
+    y, z, dest = tmp_path / "Y" / "PRM_N", tmp_path / "Z" / "PRM_N", tmp_path / "out"
+    _make_video_tree(y, {"N250102_P01/BSN0482": ["IMG_0001.mp4", "IMG_0002.AVI"]})
+    _make_video_tree(z, {"N250102/BSN0484": ["IMG_0004.AVI"]})
+    csvp = tmp_path / "videos.csv"
+    _write_csv(csvp, ["Season", "Station", "File", "Species"], [
+        ["N250102", "BSN0482", "IMG_0001.AVI", "Others"], ["N250102", "BSN0482", "IMG_0001.AVI", "Deer"],
+        ["N250102", "BSN0482", "IMG_0002.AVI", "Deer"], ["N250102", "BSN0484", "IMG_0004.AVI", "Others"],
+        ["N250102", "BSN0484", "IMG_0005.AVI", "Others"]])
+    s = nakashima_settings(dest_root=str(tmp_path / "staging"), nas_root=str(z), scan_roots=[str(tmp_path / "cards")],
+                           poll_interval_sec=0.2)
+    (tmp_path / "staging").mkdir(); (tmp_path / "cards").mkdir()
+    save_settings(s)
+
+    app = QApplication.instance() or QApplication([])
+    from camtrapdesk.ui.context import AppContext
+    from camtrapdesk.ui.main_window import MainWindow
+    from camtrapdesk.ui.pages.select_copy_page import SelectCopyPage
+    ctx = AppContext()
+    win = MainWindow(ctx)
+    win.show()
+    page = win.page(SelectCopyPage)
+    win.show_page(SelectCopyPage)
+    page.csv_row.setText(str(csvp))
+    page.load_btn.click()
+    assert page.table_data is not None and len(page.table_data.rows) == 5
+    assert page.col_season.currentText() == "Season" and page.col_file.currentText() == "File"
+    row = page.filters.add()
+    row.col.setCurrentText("Species")
+    row.val.setCurrentText("Others")
+    _pump(app, 0.1)
+    assert "条件に合う行: 3 / 5" in page.match_label.text() and "動画 3 本" in page.match_label.text()
+    assert ctx.settings.select_copy_filters == [["Species", "eq", "Others"]] and ctx.settings.select_copy_table == str(csvp)
+    page.root_row.setText(str(y))
+    page.root_add_btn.click()
+    page.nas_btn.click()
+    assert page.roots() == [str(y), str(z)] and ctx.settings.select_copy_roots == [str(y), str(z)]
+    page.dest_row.setText(str(dest))
+    page.scan()
+    for _ in range(100):
+        _pump(app, 0.1)
+        if page.plan is not None:
+            break
+    assert page.plan is not None and len(page.plan.items) == 3
+    assert [it.status for it in page.plan.items] == ["pending", "pending", "missing"]
+    assert page.table.rowCount() == 3 and page.table.item(2, 6).text() == "見つからない"
+    assert page.start_btn.isEnabled()
+    win.grab().save(str(tmp_path / "select_copy_scan.png"))
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    page.start()
+    for _ in range(100):
+        _pump(app, 0.1)
+        if not page._copying:
+            break
+    _pump(app, 0.3)
+    assert not page._copying
+    assert (dest / "N250102_P01" / "BSN0482" / "IMG_0001.mp4").is_file() and (dest / "N250102" / "BSN0484" / "IMG_0004.AVI").is_file()
+    assert not (dest / "N250102_P01" / "BSN0482" / "IMG_0002.AVI").exists()
+    assert (y / "N250102_P01" / "BSN0482" / "IMG_0001.mp4").is_file()      # 元は残る
+    assert page.table.item(0, 6).text() == "コピー済み" and "完了: 2 本" in page.status_label.text()
+    assert any(n.endswith("_selected.csv") for n in os.listdir(dest))
+    win.grab().save(str(tmp_path / "select_copy_done.png"))
+    win.close()
+    _pump(app, 0.2)
