@@ -402,8 +402,9 @@ _fast_copy_ok = True   # Windows の CopyFileExW が（ctypes の問題などで
 def copy_file_fast(src: str, dst: str, stop: threading.Event | None = None,
                    progress: Callable[[int], None] | None = None, fast: bool = True) -> None:
     """src を dst にコピーする。Windows では CopyFileExW（Explorer と同じ経路。大きなファイル向けの読み書きで、
-    NAS の中同士なら NAS が直接コピーする）。進み具合を progress(転送済みバイト) に伝え、stop が立てば途中でやめて
-    書きかけを消し CopyCancelled を投げる。他の OS は shutil.copyfile。"""
+    NAS の中同士なら NAS が直接コピーする。コピー中は Python に戻ってこないので進み具合は 1 本ごと）。
+    他の OS と fast=False のときは Python の読み書き（4 MB ごとに progress(転送済みバイト)）。
+    stop が立てば途中でやめて書きかけを消し CopyCancelled を投げる。"""
     global _fast_copy_ok
     if fast and sys.platform == "win32" and _fast_copy_ok:
         try:
@@ -432,39 +433,60 @@ def copy_file_fast(src: str, dst: str, stop: threading.Event | None = None,
                 progress(done)
 
 
+_cancel_flags: set = set()          # 進行中の CopyFileExW の pbCancel。stop が立ったら run_copy の見張りが True にする
+_cancel_lock = threading.Lock()
+_k32 = None
+
+
+def _kernel32():
+    """kernel32 の CopyFileExW を一度だけ用意する。"""
+    global _k32
+    if _k32 is None:
+        import ctypes
+        from ctypes import wintypes as wt
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CopyFileExW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wt.BOOL), wt.DWORD]
+        k.CopyFileExW.restype = wt.BOOL
+        _k32 = k
+    return _k32
+
+
+def cancel_fast_copies() -> None:
+    """進行中の CopyFileExW をすべて中止する（次の区切りで止まり、書きかけは Windows が消す）。"""
+    with _cancel_lock:
+        for flag in _cancel_flags:
+            flag.value = True
+
+
 def _copy_file_winapi(src: str, dst: str, stop: threading.Event | None, progress: Callable[[int], None] | None) -> None:
+    """CopyFileExW を、進み具合の callback 無しで呼ぶ。callback があると 64 KB ごとに Python に戻ってきて GIL を取り合い、
+    画面のスレッドが止まる（「応答なし」）ことがあるため、コピー中は Python を一切動かさない。中止は pbCancel で伝える。"""
     import ctypes
     from ctypes import wintypes as wt
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    PROGRESS_CONTINUE, PROGRESS_CANCEL = 0, 1
     ERROR_REQUEST_ABORTED = 1235
-    CB = ctypes.WINFUNCTYPE(wt.DWORD, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
-                            wt.DWORD, wt.DWORD, wt.HANDLE, wt.HANDLE, ctypes.c_void_p)
-
-    def on_progress(total, transferred, *_args):
-        if stop is not None and stop.is_set():
-            return PROGRESS_CANCEL
-        if progress:
-            try:
-                progress(int(transferred))
-            except Exception:
-                pass
-        return PROGRESS_CONTINUE
-
-    cb = CB(on_progress)
-    cancel = wt.BOOL(False)
-    k32.CopyFileExW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, CB, ctypes.c_void_p, ctypes.POINTER(wt.BOOL), wt.DWORD]
-    k32.CopyFileExW.restype = wt.BOOL
-    ok = k32.CopyFileExW(_winpath(src), _winpath(dst), cb, None, ctypes.byref(cancel), 0)
-    if not ok:
+    k32 = _kernel32()
+    cancel = wt.BOOL(bool(stop is not None and stop.is_set()))
+    with _cancel_lock:
+        _cancel_flags.add(cancel)
+    try:
+        ok = k32.CopyFileExW(_winpath(src), _winpath(dst), None, None, ctypes.byref(cancel), 0)
         err = ctypes.get_last_error()
+    finally:
+        with _cancel_lock:
+            _cancel_flags.discard(cancel)
+    if not ok:
         try:
             os.remove(dst)
         except OSError:
             pass
-        if err == ERROR_REQUEST_ABORTED:
+        if err == ERROR_REQUEST_ABORTED or (stop is not None and stop.is_set()):
             raise CopyCancelled("停止されました")
         raise ctypes.WinError(err)
+    if progress:
+        try:
+            progress(os.path.getsize(dst))
+        except OSError:
+            pass
 
 
 def _copy_one(it: CopyItem, dest: str, verify_hash: bool, stop: threading.Event, index: DestIndex,
@@ -528,17 +550,20 @@ def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
     total = len(items)
     done_n = 0
     inflight: dict[int, int] = {}
-    last_prog: dict[int, tuple[float, int, str]] = {}   # key → (最後に進んだ時刻, そのときのバイト数, 相対パス)
+    last_prog: dict[int, tuple[float, int, str, int]] = {}   # key → (最後に進んだ時刻, そのときのバイト数, 相対パス, サイズ)
     warned: set[int] = set()
     lock = threading.Lock()
     last_emit = [0.0]
     finished = threading.Event()
 
     def watch() -> None:
-        while not finished.wait(5.0):
+        while not finished.wait(0.5):
+            if stop.is_set():
+                cancel_fast_copies()
             now = time.time()
             with lock:
-                stuck = [(k, v) for k, v in last_prog.items() if now - v[0] > STALL_WARN_SEC and k not in warned]
+                # 猶予はファイルの大きさに応じて（20 MB/s でかかる時間＋60 秒）
+                stuck = [(k, v) for k, v in last_prog.items() if now - v[0] > STALL_WARN_SEC + v[3] / 20e6 and k not in warned]
                 for k, _v in stuck:
                     warned.add(k)
             for k, v in stuck:
@@ -556,12 +581,12 @@ def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
             return it
         key = id(it)
         with lock:
-            last_prog[key] = (time.time(), 0, it.rel)
+            last_prog[key] = (time.time(), 0, it.rel, it.size)
 
         def prog(n: int) -> None:
             with lock:
                 if inflight.get(key) != n:
-                    last_prog[key] = (time.time(), n, it.rel)
+                    last_prog[key] = (time.time(), n, it.rel, it.size)
                 inflight[key] = n
                 emit()
 

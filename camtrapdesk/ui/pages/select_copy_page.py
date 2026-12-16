@@ -588,7 +588,8 @@ class SelectCopyPage(QWidget):
             self._append_log("中止します（いまコピー中のファイルが終わるまで待ちます）")
 
     def _refresh_copy(self) -> None:
-        """1 秒ごとに画面を更新する。速さは直近 10 秒の増え方から出し、増えていなければその旨を出す。"""
+        """1 秒ごとに画面を更新する。速さは直近 10 秒の増え方から出し（Windows の高速コピーでは 1 本終わるごとに増える）、
+        30 秒増えていなければその旨を出す。"""
         if not self._copying:
             self._timer.stop()
             return
@@ -611,7 +612,7 @@ class SelectCopyPage(QWidget):
             # 進んでいない: 最後に増えてからの秒数
             last_inc = max((s[0] for s in self._samples if s[1] < nbytes), default=None)
             stalled = now - (last_inc if last_inc is not None else self._samples[0][0])
-            if stalled >= 5.0 and now - self._copy_t0 > 5.0:
+            if stalled >= 30.0:
                 msg += f"（{int(stalled)} 秒以上進んでいません）"
         self.status_label.setText(msg)
 
