@@ -1799,7 +1799,8 @@ def test_select_copy_verify_hash_and_stop(tmp_path):
     stop = threading.Event()
 
     def on_progress(done, total, nbytes):
-        stop.set()
+        if done >= 1:          # 最初の 1 本が終わったら止める（途中の進み具合でも呼ばれる）
+            stop.set()
 
     st = S.run_copy(plan, parallel=1, stop=stop, on_progress=on_progress, write_reports=False)
     assert st.stopped and st.n_done >= 1 and st.n_skipped >= 1 and st.n_done + st.n_skipped == 6

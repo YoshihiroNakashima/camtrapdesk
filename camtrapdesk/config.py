@@ -110,6 +110,7 @@ class Settings:
     select_copy_dest: str = ""                    # コピー先
     select_copy_parallel: int = 2                 # 同時にコピーする本数
     select_copy_verify: bool = False              # ハッシュで照合する（既定はサイズ照合）
+    select_copy_fast: bool = True                 # Windows では Explorer と同じ経路（CopyFileEx）でコピーする
     select_copy_col_season: str = "Season"
     select_copy_col_station: str = "Station"
     select_copy_col_file: str = "File"

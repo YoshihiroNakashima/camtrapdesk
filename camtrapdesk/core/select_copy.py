@@ -400,12 +400,12 @@ _fast_copy_ok = True   # Windows の CopyFileExW が（ctypes の問題などで
 
 
 def copy_file_fast(src: str, dst: str, stop: threading.Event | None = None,
-                   progress: Callable[[int], None] | None = None) -> None:
+                   progress: Callable[[int], None] | None = None, fast: bool = True) -> None:
     """src を dst にコピーする。Windows では CopyFileExW（Explorer と同じ経路。大きなファイル向けの読み書きで、
     NAS の中同士なら NAS が直接コピーする）。進み具合を progress(転送済みバイト) に伝え、stop が立てば途中でやめて
     書きかけを消し CopyCancelled を投げる。他の OS は shutil.copyfile。"""
     global _fast_copy_ok
-    if sys.platform == "win32" and _fast_copy_ok:
+    if fast and sys.platform == "win32" and _fast_copy_ok:
         try:
             _copy_file_winapi(src, dst, stop, progress)
             return
@@ -413,18 +413,23 @@ def copy_file_fast(src: str, dst: str, stop: threading.Event | None = None,
             raise
         except Exception:
             _fast_copy_ok = False
-    shutil.copyfile(src, dst)
-    if stop is not None and stop.is_set():
-        try:
-            os.remove(dst)
-        except OSError:
-            pass
-        raise CopyCancelled("停止されました")
-    if progress:
-        try:
-            progress(os.path.getsize(dst))
-        except OSError:
-            pass
+    done = 0
+    with open(src, "rb", buffering=0) as fi, open(dst, "wb", buffering=0) as fo:
+        while True:
+            if stop is not None and stop.is_set():
+                fo.close()
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                raise CopyCancelled("停止されました")
+            chunk = fi.read(4 << 20)
+            if not chunk:
+                break
+            fo.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done)
 
 
 def _copy_file_winapi(src: str, dst: str, stop: threading.Event | None, progress: Callable[[int], None] | None) -> None:
@@ -463,7 +468,7 @@ def _copy_file_winapi(src: str, dst: str, stop: threading.Event | None, progress
 
 
 def _copy_one(it: CopyItem, dest: str, verify_hash: bool, stop: threading.Event, index: DestIndex,
-              progress: Callable[[int], None] | None = None) -> None:
+              progress: Callable[[int], None] | None = None, fast: bool = True) -> None:
     dst = os.path.join(dest, it.rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if index.has(dst):
@@ -479,7 +484,7 @@ def _copy_one(it: CopyItem, dest: str, verify_hash: bool, stop: threading.Event,
                 os.remove(dst)
                 raise OSError("ハッシュが一致しません（コピー先を消しました）")
         else:
-            copy_file_fast(it.src, tmp, stop=stop, progress=progress)
+            copy_file_fast(it.src, tmp, stop=stop, progress=progress, fast=fast)
             st = os.stat(it.src)
             got = os.path.getsize(tmp)
             if got != st.st_size:
@@ -506,12 +511,16 @@ def _copy_one(it: CopyItem, dest: str, verify_hash: bool, stop: threading.Event,
         it.seconds = time.time() - t0
 
 
+STALL_WARN_SEC = 60.0   # 1 本のファイルがこの秒数まったく進まなければログに出す（NAS の応答待ちなど）
+
+
 def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
              stop: threading.Event | None = None,
              on_progress: Callable[[int, int, int], None] | None = None,
              on_log: Callable[[str], None] | None = None,
-             write_reports: bool = True) -> CopyStats:
-    """計画のうち pending のものをコピーする。on_progress(終わった本数, 全体の本数, 転送済みバイト数（途中の分も含む）)。"""
+             write_reports: bool = True, fast: bool = True) -> CopyStats:
+    """計画のうち pending のものをコピーする。on_progress(終わった本数, 全体の本数, 転送済みバイト数（途中の分も含む）)。
+    fast=False なら Windows でも Python の読み書きでコピーする（切り分け用）。"""
     stop = stop or threading.Event()
     items = plan.to_copy
     stats = CopyStats()
@@ -519,8 +528,22 @@ def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
     total = len(items)
     done_n = 0
     inflight: dict[int, int] = {}
+    last_prog: dict[int, tuple[float, int, str]] = {}   # key → (最後に進んだ時刻, そのときのバイト数, 相対パス)
+    warned: set[int] = set()
     lock = threading.Lock()
     last_emit = [0.0]
+    finished = threading.Event()
+
+    def watch() -> None:
+        while not finished.wait(5.0):
+            now = time.time()
+            with lock:
+                stuck = [(k, v) for k, v in last_prog.items() if now - v[0] > STALL_WARN_SEC and k not in warned]
+                for k, _v in stuck:
+                    warned.add(k)
+            for k, v in stuck:
+                if on_log:
+                    on_log(f"{v[2]}: {int(now - v[0])} 秒進んでいません（{v[1] / 1e6:.0f} MB まで）。NAS の応答待ちかもしれません")
 
     def emit(force: bool = False) -> None:
         if on_progress and (force or time.time() - last_emit[0] > 0.5):
@@ -532,44 +555,39 @@ def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
             it.status, it.note = "skipped", "中止"
             return it
         key = id(it)
+        with lock:
+            last_prog[key] = (time.time(), 0, it.rel)
 
         def prog(n: int) -> None:
             with lock:
+                if inflight.get(key) != n:
+                    last_prog[key] = (time.time(), n, it.rel)
                 inflight[key] = n
                 emit()
 
         try:
-            _copy_one(it, plan.dest, verify_hash, stop, plan.dest_index, progress=prog)
+            _copy_one(it, plan.dest, verify_hash, stop, plan.dest_index, progress=prog, fast=fast)
         except CopyCancelled:
             pass
         finally:
             with lock:
                 inflight.pop(key, None)
+                last_prog.pop(key, None)
         return it
 
-    with ThreadPoolExecutor(max_workers=max(1, int(parallel)), thread_name_prefix="select-copy") as ex:
-        futs = [ex.submit(work, it) for it in items]
-        for f in as_completed(futs):
-            it = f.result()
-            with lock:
-                if it.status == "done":
-                    stats.n_done += 1
-                    stats.bytes_done += it.size
-                    if on_log:
-                        rate = it.size / 1e6 / it.seconds if it.seconds > 0 else 0.0
-                        on_log(f"{it.rel}（{it.size / 1e6:.0f} MB、{it.seconds:.1f} 秒、{rate:.0f} MB/s）")
-                elif it.status == "failed":
-                    stats.n_failed += 1
-                    if on_log:
-                        on_log(f"失敗: {it.rel}: {it.note}")
-                elif it.status == "exists":
-                    stats.n_skipped += 1
-                    if on_log:
-                        on_log(f"飛ばした（コピー先にあり）: {it.rel}")
-                else:
-                    stats.n_skipped += 1
-                done_n += 1
-                emit(force=True)
+    watcher = threading.Thread(target=watch, name="select-copy-watch", daemon=True)
+    watcher.start()
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, int(parallel)), thread_name_prefix="select-copy") as ex:
+            futs = [ex.submit(work, it) for it in items]
+            for f in as_completed(futs):
+                it = f.result()
+                _account(it, stats, on_log, lock)
+                with lock:
+                    done_n += 1
+                    emit(force=True)
+    finally:
+        finished.set()
     stats.stopped = stop.is_set()
     stats.seconds = time.time() - t0
     if write_reports:
@@ -579,6 +597,26 @@ def run_copy(plan: CopyPlan, parallel: int = 2, verify_hash: bool = False,
             if on_log:
                 on_log(f"報告ファイルを書けません: {e}")
     return stats
+
+
+def _account(it: CopyItem, stats: CopyStats, on_log: Callable[[str], None] | None, lock: threading.Lock) -> None:
+    with lock:
+        if it.status == "done":
+            stats.n_done += 1
+            stats.bytes_done += it.size
+            if on_log:
+                rate = it.size / 1e6 / it.seconds if it.seconds > 0 else 0.0
+                on_log(f"{it.rel}（{it.size / 1e6:.0f} MB、{it.seconds:.1f} 秒、{rate:.0f} MB/s）")
+        elif it.status == "failed":
+            stats.n_failed += 1
+            if on_log:
+                on_log(f"失敗: {it.rel}: {it.note}")
+        elif it.status == "exists":
+            stats.n_skipped += 1
+            if on_log:
+                on_log(f"飛ばした（コピー先にあり）: {it.rel}")
+        else:
+            stats.n_skipped += 1
 
 
 def write_reports_to(plan: CopyPlan, stats: CopyStats | None = None, when: datetime | None = None) -> list[str]:

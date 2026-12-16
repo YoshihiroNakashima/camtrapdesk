@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                QListWidget, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
                                QVBoxLayout, QWidget)
@@ -175,7 +175,6 @@ class FilterList(QWidget):
 class SelectCopyPage(QWidget):
     _plan_done = Signal(object)          # CopyPlan（探索スレッドから）
     _plan_progress = Signal(int, int)
-    _copy_progress = Signal(int, int, int)
     _copy_log = Signal(str)
     _copy_done = Signal(object)          # CopyStats
 
@@ -187,6 +186,8 @@ class SelectCopyPage(QWidget):
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._copying = False
+        self._prog: tuple[int, int, int, float] = (0, 0, 0, 0.0)   # (終わった本数, 全体, 転送済みバイト, 時刻)。コピー側のスレッドが書く
+        self._samples: list[tuple[float, int]] = []                 # 最近の (時刻, 転送済みバイト)。速さの計算用
         self._loading = True
         s = ctx.settings
         root = QVBoxLayout(self)
@@ -279,11 +280,17 @@ class SelectCopyPage(QWidget):
         self.verify_chk = QCheckBox("ハッシュで照合する（遅くなる。既定はサイズ照合）")
         self.verify_chk.setChecked(bool(s.select_copy_verify))
         self.verify_chk.toggled.connect(lambda _v: self._autosave())
+        self.fast_chk = QCheckBox("Windows の高速コピーを使う")
+        self.fast_chk.setToolTip("Explorer と同じ経路（CopyFileEx）でコピーします。外すと Python の読み書きでコピーします（遅いが、進まなくなるときの切り分けに）")
+        self.fast_chk.setChecked(bool(s.select_copy_fast))
+        self.fast_chk.toggled.connect(lambda _v: self._autosave())
         h3.addWidget(QLabel("同時に"))
         h3.addWidget(self.parallel)
         h3.addWidget(QLabel("本"))
         h3.addSpacing(16)
         h3.addWidget(self.verify_chk)
+        h3.addSpacing(16)
+        h3.addWidget(self.fast_chk)
         h3.addStretch(1)
         f3.addRow("", h3)
         root.addWidget(box3)
@@ -327,7 +334,9 @@ class SelectCopyPage(QWidget):
 
         self._plan_done.connect(self._on_plan_done)
         self._plan_progress.connect(lambda i, n: self.status_label.setText(f"保存場所を探しています… {i}/{n}"))
-        self._copy_progress.connect(self._on_copy_progress)
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._refresh_copy)
         self._copy_log.connect(self._append_log)
         self._copy_done.connect(self._on_copy_done)
 
@@ -434,6 +443,7 @@ class SelectCopyPage(QWidget):
         s = self.ctx.settings
         new = dict(select_copy_table=self.csv_row.text(), select_copy_roots=self.roots(), select_copy_dest=self.dest_row.text(),
                    select_copy_parallel=int(self.parallel.value()), select_copy_verify=bool(self.verify_chk.isChecked()),
+                   select_copy_fast=bool(self.fast_chk.isChecked()),
                    select_copy_col_season=self.col_season.currentText().strip(),
                    select_copy_col_station=self.col_station.currentText().strip(),
                    select_copy_col_file=self.col_file.currentText().strip(),
@@ -543,18 +553,26 @@ class SelectCopyPage(QWidget):
             return
         self._copying = True
         self._copy_t0 = time.time()
+        self._prog = (0, len(plan.to_copy), 0, time.time())
+        self._samples = []
+        self._timer.start()
         self._stop.clear()
         self.start_btn.setEnabled(False)
         self.scan_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.bar.setValue(0)
         self._append_log(f"コピーを開始: {len(plan.to_copy)} 本（{human_size(plan.n_bytes)}）→ {plan.dest}")
-        parallel, verify = int(self.parallel.value()), bool(self.verify_chk.isChecked())
+        parallel, verify, fast = int(self.parallel.value()), bool(self.verify_chk.isChecked()), bool(self.fast_chk.isChecked())
+        if not fast:
+            self._append_log("Windows の高速コピーは使わず、Python の読み書きでコピーします")
+
+        def on_progress(done: int, total: int, nbytes: int) -> None:
+            self._prog = (done, total, nbytes, time.time())       # 画面はタイマーで読む（コピー側から画面を触らない）
 
         def work() -> None:
             try:
                 st = S.run_copy(plan, parallel=parallel, verify_hash=verify, stop=self._stop,
-                                on_progress=self._copy_progress.emit, on_log=self._copy_log.emit)
+                                on_progress=on_progress, on_log=self._copy_log.emit, fast=fast)
             except Exception as e:  # pragma: no cover
                 self._copy_log.emit(f"コピーでエラー: {e}")
                 st = S.CopyStats(stopped=True)
@@ -569,18 +587,37 @@ class SelectCopyPage(QWidget):
             self.stop_btn.setEnabled(False)
             self._append_log("中止します（いまコピー中のファイルが終わるまで待ちます）")
 
-    def _on_copy_progress(self, done: int, total: int, nbytes: int) -> None:
+    def _refresh_copy(self) -> None:
+        """1 秒ごとに画面を更新する。速さは直近 10 秒の増え方から出し、増えていなければその旨を出す。"""
+        if not self._copying:
+            self._timer.stop()
+            return
+        done, total, nbytes, _t = self._prog
         plan = self.plan
         total_bytes = plan.n_bytes if plan else 0
+        now = time.time()
+        self._samples.append((now, nbytes))
+        self._samples = [s for s in self._samples if now - s[0] <= 10.0]
+        t_old, b_old = self._samples[0]
+        rate = (nbytes - b_old) / 1e6 / (now - t_old) if now - t_old >= 1.0 else 0.0
         self.bar.setValue(min(1000, int(1000 * nbytes / total_bytes)) if total_bytes else (int(1000 * done / total) if total else 0))
         self.bar.setFormat(f"{done}/{total} 本（{human_size(nbytes)} / {human_size(total_bytes)}）")
-        dt = time.time() - getattr(self, "_copy_t0", time.time())
-        rate = nbytes / 1e6 / dt if dt > 0.5 else 0.0
-        left = (total_bytes - nbytes) / (rate * 1e6) if rate > 0 else 0.0
-        self.status_label.setText(f"コピー中… {done}/{total} 本、{rate:.0f} MB/s" + (f"、残り約 {left / 60:.0f} 分" if rate > 0 and left > 90 else ""))
+        msg = f"コピー中… {done}/{total} 本、{rate:.0f} MB/s"
+        if rate > 0:
+            left = (total_bytes - nbytes) / (rate * 1e6)
+            if left > 90:
+                msg += f"、残り約 {left / 60:.0f} 分"
+        else:
+            # 進んでいない: 最後に増えてからの秒数
+            last_inc = max((s[0] for s in self._samples if s[1] < nbytes), default=None)
+            stalled = now - (last_inc if last_inc is not None else self._samples[0][0])
+            if stalled >= 5.0 and now - self._copy_t0 > 5.0:
+                msg += f"（{int(stalled)} 秒以上進んでいません）"
+        self.status_label.setText(msg)
 
     def _on_copy_done(self, st: S.CopyStats) -> None:
         self._copying = False
+        self._timer.stop()
         self.stop_btn.setEnabled(False)
         self.scan_btn.setEnabled(True)
         self._show_plan()
